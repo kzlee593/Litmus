@@ -12,6 +12,7 @@ import os
 import json
 import logging
 import asyncio
+import re
 
 import httpx
 from pydantic import BaseModel
@@ -27,19 +28,34 @@ MAX_SEARCHES_PER_JOB = 15  # grounding is billed per search query issued, not pe
 # Fact Check ratings are free text ("False", "Mostly False", "Misleading", "Pants on Fire", ...).
 # This is a best-effort keyword mapping onto our five-value verdict enum -- documented as a
 # heuristic, not a claim of perfect accuracy.
-_REFUTED_WORDS = ["false", "fake", "hoax", "incorrect", "fabricated", "debunked", "pants on fire", "no evidence"]
+#
+# Matched as whole words/phrases, checked in order disputed -> refuted -> supported. Whole-word
+# matching matters: plain substring matching read "Untrue" and "Inaccurate" as containing
+# "true"/"accurate" and mapped them to *supported* -- the exact opposite of the rating.
 _DISPUTED_WORDS = ["misleading", "mostly false", "partly false", "half true", "unproven", "out of context",
-                    "exaggerat", "unsupported", "mixture", "needs context", "lacks context"]
+                   r"exaggerat\w*", "unsupported", "mixture", "needs context", "lacks context",
+                   "unverified", "unconfirmed", "unsubstantiated"]
+_REFUTED_WORDS = ["false", "fake", "hoax", "untrue", "not true", "incorrect", "inaccurate", "not correct",
+                  "not real", "fabricated", "debunked", "pants on fire", "no evidence"]
 _SUPPORTED_WORDS = ["true", "correct", "accurate", "confirmed", "verified", "real"]
+
+
+def _word_pattern(words: list[str]) -> re.Pattern:
+    return re.compile(r"\b(?:" + "|".join(words) + r")\b")
+
+
+_DISPUTED_RE = _word_pattern(_DISPUTED_WORDS)
+_REFUTED_RE = _word_pattern(_REFUTED_WORDS)
+_SUPPORTED_RE = _word_pattern(_SUPPORTED_WORDS)
 
 
 def _rating_to_verdict(rating: str) -> str:
     r = rating.lower()
-    if any(w in r for w in _DISPUTED_WORDS):
+    if _DISPUTED_RE.search(r):
         return "disputed"
-    if any(w in r for w in _REFUTED_WORDS):
+    if _REFUTED_RE.search(r):
         return "refuted"
-    if any(w in r for w in _SUPPORTED_WORDS):
+    if _SUPPORTED_RE.search(r):
         return "supported"
     return "disputed"  # an unrecognised rating is treated as contested, not confidently either way
 
@@ -119,6 +135,25 @@ def _get_client():
     )
 
 
+_LINK_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; LitmusLinkCheck/1.0)"}
+
+
+def _link_is_live(url: str) -> bool:
+    """True if the URL is http(s) and answers with a non-error status. Many sites reject HEAD,
+    so fall back to GET. Bot-blocking responses (401/403/429) still prove the page exists, so
+    they count as live -- what we're filtering out is invented URLs (404/410, DNS failures)."""
+    if not re.match(r"^https?://", url or "", re.IGNORECASE):
+        return False
+    try:
+        with httpx.Client(headers=_LINK_HEADERS, timeout=5, follow_redirects=True) as http:
+            resp = http.head(url)
+            if resp.status_code in (405, 501) or resp.status_code >= 500:
+                resp = http.get(url)
+        return resp.status_code < 400 or resp.status_code in (401, 403, 429)
+    except httpx.HTTPError:
+        return False
+
+
 def grounding_lookup(claim_text: str, claim_id: str) -> models.ClaimVerdict:
     """Search-grounded fallback for claims the Fact Check API missed. Always returns a
     ClaimVerdict -- if no real evidence turns up, it is forced to 'unverified' in code
@@ -150,10 +185,16 @@ def grounding_lookup(claim_text: str, claim_id: str) -> models.ClaimVerdict:
     ]
     evidence_source = "grounding_metadata" if evidence else None
 
-    # 2. Fallback: URLs the model wrote into the required schema field.
+    # 2. Fallback: URLs the model wrote into the required schema field. Unlike grounding
+    #    metadata, these are model-written text, so they could be made up. Only keep the ones
+    #    that actually open (non-negotiable #5: a dead link looks like evidence and isn't).
     if not evidence:
-        evidence = [models.Evidence(url=e.url, title=e.title, publisher=e.publisher, date=e.date)
-                    for e in raw.evidence]
+        candidates = [models.Evidence(url=e.url, title=e.title, publisher=e.publisher, date=e.date)
+                      for e in raw.evidence]
+        evidence = [e for e in candidates if _link_is_live(e.url)]
+        if len(evidence) < len(candidates):
+            log.warning("dropped %d dead/invalid fallback link(s) (claim_id=%s)",
+                        len(candidates) - len(evidence), claim_id)
         evidence_source = "schema_fallback" if evidence else "none"
         log.warning("grounding_chunks empty; used schema fallback (claim_id=%s)", claim_id)
 
@@ -177,8 +218,23 @@ def grounding_lookup(claim_text: str, claim_id: str) -> models.ClaimVerdict:
 # --- Tying it together: one call per claim, concurrent, capped ---
 
 async def verify_claim(claim: models.Claim, _search_count: list[int]) -> models.ClaimVerdict:
-    """Verify a single claim: skip if not checkable, try Fact Check, fall back to grounding
-    (unless the per-job search cap is already spent)."""
+    """Verify a single claim. A failure here (an API timeout, a quota error, a malformed model
+    response) only affects THIS claim -- it comes back `unverified` -- instead of raising out of
+    asyncio.gather and failing the whole job, which used to throw away every other claim's result."""
+    try:
+        return await _verify_claim(claim, _search_count)
+    except Exception:
+        log.exception("verification failed for claim_id=%s; marking unverified", claim.id)
+        return models.ClaimVerdict(
+            claim_id=claim.id, verdict="unverified", confidence=0.0,
+            reasoning="Evidence lookup failed for this claim, so it could not be checked.",
+            evidence=[], evidence_source="none",
+        )
+
+
+async def _verify_claim(claim: models.Claim, _search_count: list[int]) -> models.ClaimVerdict:
+    """Skip if not checkable, try Fact Check, fall back to grounding (unless the per-job search
+    cap is already spent)."""
     if not claim.checkable:
         return models.ClaimVerdict(
             claim_id=claim.id, verdict="not_checkable", confidence=1.0,
