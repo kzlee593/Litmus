@@ -65,8 +65,9 @@ evidence available" rather than a misleadingly clean number.
 - **Backend:** Python + FastAPI, deployed on Cloud Run
 - **AI / retrieval:** Gemini (via Vertex AI) for claim extraction, Google Fact Check Tools API +
   Google Search grounding for verification, Cloud Vision web detection for provenance
-- **Frontend:** plain HTML/JS, talking directly to the Cloud Run backend
-- **Chrome extension:** one-click "Check with Litmus" from any YouTube Shorts page
+- **Frontend:** React + Vite + Tailwind (`frontend/`), built to `frontend/dist/` and served by the
+  same FastAPI app, so the site and the API share one origin
+- **Chrome extension:** a content script that checks the Short you're watching, right on the page
 - **Jobs:** in-process background tasks (a job takes 20–40 seconds), single Cloud Run instance
 - **Cache:** results are cached as JSON files committed to `cache/`, so seeded demo results
   survive redeploys
@@ -82,8 +83,11 @@ score.py        Stage 5 — arithmetic scoring over verdicts
 models.py       Pydantic models — the data contract shared by backend and frontend
 jobs.py         In-process job status tracking
 cache.py        On-disk JSON result cache
-web/            Frontend (paste-a-link UI)
-extension/      Chrome extension (one-click check from a YouTube Shorts page)
+frontend/       Website (React + Vite) and the extension's source (src/extension/)
+tests/          Offline test suite -- no Google API calls, runs in about a second
+cache/          Committed demo results, served instantly and without any API keys
+extension/      First version of the Chrome extension (plain JS)
+web/            First version of the website (plain HTML/JS), kept for reference
 spikes/         Early exploratory scripts for individual API integrations
 ```
 
@@ -101,9 +105,14 @@ spikes/         Early exploratory scripts for individual API integrations
 ```bash
 git clone https://github.com/hayder-zikry/Litmus.git
 cd Litmus
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt
+
+cd frontend && npm install && npm run build && cd ..
 ```
+
+The frontend build creates `frontend/dist/`, which the backend serves as the website. Without
+it the API still runs, just without the site.
 
 ### Configure
 
@@ -133,13 +142,29 @@ Cloud Vision uses the same ADC.
 uvicorn main:app --reload
 ```
 
-Then open `web/index.html`, or point any HTTP client at:
+Then open http://localhost:8000. The two demo videos in `cache/` load instantly with no API keys
+configured, and adding `?mock=1` to the URL runs the whole UI on sample data.
+
+For frontend work with hot reload, run `npm run dev` in `frontend/` alongside the backend; API
+calls are proxied to port 8000.
+
+The API itself:
 
 ```
 POST /analyze          {"url": "https://www.youtube.com/shorts/..."}
 GET  /jobs/{job_id}
 GET  /health
 ```
+
+### Tests
+
+```bash
+pytest
+```
+
+The suite runs fully offline (Gemini, Fact Check and Vision are faked) and covers the rules that
+make Litmus what it is: URL validation, the scoring formula, verdicts forced to `unverified`
+without evidence, invented fallback links being dropped, and one failed lookup not sinking a job.
 
 ### Deploy
 
@@ -155,8 +180,12 @@ gcloud run deploy litmus-api \
 
 ### Chrome extension
 
-Load `extension/` via `chrome://extensions` → Developer mode → Load unpacked. It adds a
-one-click "Check with Litmus" button on any YouTube Shorts page.
+```bash
+cd frontend && npm run build:ext
+```
+
+Then load `frontend/extension-dist/` via `chrome://extensions` → Developer mode → Load unpacked.
+Stay on a Short for a few seconds and Litmus checks it, showing the result in a panel on the page.
 
 ## What it deliberately doesn't do
 
