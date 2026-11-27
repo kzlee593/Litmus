@@ -6,6 +6,14 @@ import string
 import threading
 import time
 from collections import deque
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# Load .env before anything reads os.environ. Previously only extract.py did this, so keys like
+# FACTCHECK_API_KEY were only available by luck of call order. No-op on Cloud Run (no .env file;
+# env vars are set on the service).
+load_dotenv()
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -81,7 +89,13 @@ def run_pipeline(job_id: str, video_id: str, canonical_url: str,
         verdicts = asyncio.run(verify.verify_claims(extraction.claims))
         jobs.update_status(job_id, "tracing", verdicts=verdicts)
 
-        provenance = provenance_module.provenance(video_id)
+        try:
+            provenance = provenance_module.provenance(video_id)
+        except Exception:
+            # Footage tracing is a bonus signal. If Cloud Vision is down or not enabled, still
+            # deliver the claims and verdicts rather than failing the whole job.
+            log.exception("provenance failed for job_id=%s; continuing without it", job_id)
+            provenance = models.Provenance()
         score = score_module.compute_score(extraction.claims, verdicts)
 
         finished = jobs.update_status(job_id, "done", provenance=provenance, score=score)
@@ -153,4 +167,12 @@ def get_job(job_id: str):
 # Serves the built React frontend (frontend/dist/, built via `npm run build`) from this same
 # Cloud Run service. Mounted LAST so it only catches what the routes above didn't -- /health,
 # /analyze, /jobs/{id} still resolve to their own handlers first.
-app.mount("/", StaticFiles(directory="frontend/dist", html=True), name="static")
+#
+# frontend/dist/ is a build output and isn't committed, so on a fresh clone it doesn't exist.
+# Skip the mount (with a warning) instead of crashing, so the API still runs on its own.
+FRONTEND_DIST = Path(__file__).parent / "frontend" / "dist"
+if FRONTEND_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="static")
+else:
+    log.warning("frontend/dist not found -- serving the API only. "
+                "Run `npm install && npm run build` in frontend/ to serve the website too.")

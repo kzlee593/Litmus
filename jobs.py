@@ -8,6 +8,16 @@ import models
 
 _jobs: dict[str, models.AnalysisResult] = {}
 
+# Jobs are only polled for a minute or so after they're created, so keep the most recent few
+# hundred and drop the oldest. Without a cap this dict grows for as long as the instance lives.
+MAX_JOBS = 500
+
+
+def _put(job_id: str, job: models.AnalysisResult) -> None:
+    _jobs[job_id] = job
+    while len(_jobs) > MAX_JOBS:
+        del _jobs[next(iter(_jobs))]  # dicts keep insertion order, so this is the oldest
+
 
 def create_job(job_id: str, video_id: str, video_url: str,
                start_s: float | None = None, end_s: float | None = None) -> models.AnalysisResult:
@@ -15,7 +25,7 @@ def create_job(job_id: str, video_id: str, video_url: str,
         job_id=job_id, status="queued", video_id=video_id, video_url=video_url,
         start_s=start_s, end_s=end_s,
     )
-    _jobs[job_id] = job
+    _put(job_id, job)
     return job
 
 
@@ -23,7 +33,7 @@ def store(job_id: str, result: models.AnalysisResult) -> models.AnalysisResult:
     """Store a full result directly under this job_id (used for cache hits, where the whole
     result already exists and there's nothing to run in the background)."""
     stamped = result.model_copy(update={"job_id": job_id})
-    _jobs[job_id] = stamped
+    _put(job_id, stamped)
     return stamped
 
 
