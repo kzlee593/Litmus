@@ -11,4 +11,13 @@ export default defineConfig({
       '@': fileURLToPath(new URL('./src', import.meta.url)),
     },
   },
+  // `npm run dev` serves the site on its own port; forward API calls to the local backend
+  // (`uvicorn main:app --port 8000`) so same-origin requests still work during development.
+  server: {
+    proxy: {
+      '/analyze': 'http://localhost:8000',
+      '/jobs': 'http://localhost:8000',
+      '/health': 'http://localhost:8000',
+    },
+  },
 })
